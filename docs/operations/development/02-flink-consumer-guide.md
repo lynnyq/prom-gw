@@ -1364,6 +1364,49 @@ env.getCheckpointConfig().setCheckpointStorage("hdfs:///flink/checkpoints/agg5m-
 
 > **攒批与 checkpoint 的关系**:`BufferingStarRocksSink` 实现 `CheckpointedFunction`,`snapshotState` 时强制 flush buffer,确保 checkpoint 完成时数据已写入 StarRocks 或 DLQ。checkpoint 间隔(60s)应 ≥ `sr-batch-interval-ms`(10s),避免 checkpoint 频繁打断攒批。
 
+#### 12.3.1 S3 / MinIO Checkpoint 配置
+
+Checkpoint 存储路径支持 `s3://` scheme,使用 S3、MinIO 或其他 S3 兼容对象存储时需:
+
+**前置条件**:Flink 镜像必须包含 S3 文件系统插件(`flink-s3-fs-hadoop`),否则 checkpoint 时会报 `UnsupportedFileSystemSchemeException: scheme 's3'`。
+
+**安装方式**(见生产部署文档 §2.8):
+
+```bash
+cd /appdata/flink
+mkdir -p plugins/s3-fs-hadoop
+wget https://repo1.maven.org/maven2/org/apache/flink/flink-s3-fs-hadoop/1.19.2/flink-s3-fs-hadoop-1.19.2.jar \
+  -O plugins/s3-fs-hadoop/flink-s3-fs-hadoop-1.19.2.jar
+```
+
+**作业提交时注入 S3 凭证**(推荐方式,凭证不进 flink-conf.yaml):
+
+```bash
+# MinIO 示例
+--checkpoint-path s3://flink-checkpoints/agg5m-sz \
+  --s3-endpoint http://minio.internal:9000 \
+  --s3-access-key minioadmin \
+  --s3-secret-key minioadminpassword \
+  --s3-path-style true \
+  --s3-ssl-enabled false
+
+# AWS S3 示例
+--checkpoint-path s3://my-flink-bucket/checkpoints/agg5m-bj \
+  --s3-access-key AKIAXXXXXXXXXXXXXXXXX \
+  --s3-secret-key xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \
+  --s3-region ap-beijing-1
+```
+
+`Agg5mJob` 启动时会检测 `checkpointPath` 是否以 `s3://` 开头,自动将 S3 参数注入 Flink Configuration(见 [Agg5mJob.java](../../../examples/flink-agg5m-starrocks/src/main/java/com/lynnyq/promgw/Agg5mJob.java) `injectS3ConfigIfNeeded` 方法)。
+
+**三种存储后端对比**:
+
+| 后端 | scheme | 适用场景 | 部署复杂度 |
+|---|---|---|---|
+| 本地文件系统 / NFS | `file://` | 本地开发 / 小规模测试 | 最低 |
+| HDFS | `hdfs://` | 已有 Hadoop 集群的大规模生产 | 高(Hadoop 运维成本) |
+| S3 / MinIO | `s3://` | 跨机房容灾 / 无 Hadoop 集群 | 低(仅需装插件) |
+
 ### 12.4 资源调优建议
 
 | 维度 | 建议值 | 说明 |

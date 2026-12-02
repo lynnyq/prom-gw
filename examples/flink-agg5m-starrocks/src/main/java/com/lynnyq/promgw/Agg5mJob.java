@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Properties;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.kafka.source.KafkaSource;
 import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
 import org.apache.flink.streaming.api.CheckpointingMode;
@@ -60,6 +61,14 @@ public class Agg5mJob {
 
         // 1. 执行环境
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        // 1.1 S3 Checkpoint 配置注入:当 checkpointPath 使用 s3:// scheme 时,
+        // 将 S3 凭证和端点参数写入 Flink 作业级 Configuration,
+        // 供 flink-s3-fs-hadoop / flink-s3-fs-presto 文件系统插件读取。
+        // 注意:镜像需在 plugins 目录下包含 flink-s3-fs-hadoop 插件,
+        // 否则会抛 UnsupportedFileSystemSchemeException: scheme 's3'。
+        injectS3ConfigIfNeeded(env, cfg);
+
         env.enableCheckpointing(cfg.checkpointIntervalMs, CheckpointingMode.EXACTLY_ONCE);
         env.getCheckpointConfig().setMinPauseBetweenCheckpoints(30_000L);
         env.getCheckpointConfig().setCheckpointTimeout(300_000L);
@@ -214,5 +223,52 @@ public class Agg5mJob {
                         "不支持的 --kafka-offset-reset 取值: " + reset
                                 + " (可选: earliest/latest/none)");
         }
+    }
+
+    /**
+     * injectS3ConfigIfNeeded 当 checkpointPath 使用 s3:// scheme 时,
+     * 将 S3 配置注入 Flink 作业级 Configuration。
+     *
+     * Flink S3 文件系统插件(flink-s3-fs-hadoop / flink-s3-fs-presto)
+     * 读取这些配置项。镜像必须包含对应插件,否则 checkpoint 时会抛
+     * UnsupportedFileSystemSchemeException。
+     *
+     * 参考:https://nightlies.apache.org/flink/flink-docs-release-1.19/docs/deployment/filesystems/s3/
+     */
+    static void injectS3ConfigIfNeeded(StreamExecutionEnvironment env, JobConfig cfg) {
+        if (cfg.checkpointPath == null || !cfg.checkpointPath.startsWith("s3://")) {
+            return;
+        }
+
+        Configuration flinkConf = env.getConfiguration();
+
+        // 必需:凭证(access key + secret key 或通过 provider 自动获取)
+        if (!cfg.s3AccessKey.isEmpty()) {
+            flinkConf.setString("s3.access-key", cfg.s3AccessKey);
+        }
+        if (!cfg.s3SecretKey.isEmpty()) {
+            flinkConf.setString("s3.secret-key", cfg.s3SecretKey);
+        }
+        // 可选:自定义 endpoint(MinIO / 私有 S3 兼容服务 / 同区域加速 endpoint)
+        if (!cfg.s3Endpoint.isEmpty()) {
+            flinkConf.setString("s3.endpoint", cfg.s3Endpoint);
+        }
+        // 可选:region(AWS 原生 S3 需指定)
+        if (!cfg.s3Region.isEmpty()) {
+            flinkConf.setString("s3.region", cfg.s3Region);
+        }
+        // 可选:path-style access(MinIO 和多数 S3 兼容服务需 true)
+        flinkConf.setBoolean("s3.path-style-access", cfg.s3PathStyle);
+        // 可选:SSL(私有化 endpoint 如果是 http:// 需 false)
+        flinkConf.setBoolean("s3.ssl.enabled", cfg.s3SslEnabled);
+        // 可选:provider(如环境变量/AWS creds 链等)
+        if (!cfg.s3Provider.isEmpty()) {
+            flinkConf.setString("s3.amazonaws.com.credentials.provider", cfg.s3Provider);
+        }
+
+        LOG.info("S3 checkpoint config injected: endpoint={}, region={}, pathStyle={}, ssl={}",
+                cfg.s3Endpoint.isEmpty() ? "(default)" : cfg.s3Endpoint,
+                cfg.s3Region.isEmpty() ? "(default)" : cfg.s3Region,
+                cfg.s3PathStyle, cfg.s3SslEnabled);
     }
 }

@@ -152,6 +152,49 @@ ls /appdata/flink/bin/flink   # 确认解压成功
 # 安装 Hadoop 3.3+ 并配置 HDFS,见 Hadoop 官方文档
 ```
 
+### 2.8 安装 S3 文件系统插件(可选,Checkpoint 用 S3/MinIO 时)
+
+如果使用 S3、MinIO 或其他 S3 兼容对象存储作为 Checkpoint/Savepoint 后端,
+必须安装 Flink S3 文件系统插件,否则 checkpoint 时会报 `UnsupportedFileSystemSchemeException: scheme 's3'`。
+
+**推荐插件**:`flink-s3-fs-hadoop`(兼容性最好,Flink 1.19 内置 flink-shaded-hadoop-2 依赖)
+
+```bash
+# 下载 Flink S3 Hadoop 插件(与 Flink 版本严格对应)
+cd /appdata/flink
+mkdir -p plugins/s3-fs-hadoop
+
+# 方法 A:从 Maven Central 下载
+wget https://repo1.maven.org/maven2/org/apache/flink/flink-s3-fs-hadoop/1.19.2/flink-s3-fs-hadoop-1.19.2.jar \
+  -O plugins/s3-fs-hadoop/flink-s3-fs-hadoop-1.19.2.jar
+
+# 方法 B:如果使用 presto 实现(备选)
+# wget https://repo1.maven.org/maven2/org/apache/flink/flink-s3-fs-presto/1.19.2/flink-s3-fs-presto-1.19.2.jar \
+#   -O plugins/s3-fs-presto/flink-s3-fs-presto-1.19.2.jar
+
+# 验证插件目录结构(Flink 插件必须放在 plugins/<plugin-name>/ 子目录下)
+ls plugins/s3-fs-hadoop/
+# 期望:flink-s3-fs-hadoop-1.19.2.jar
+
+# 分发到所有节点
+for host in jm-2 tm-1 tm-2 tm-3 tm-4 tm-5 tm-6; do
+    rsync -avz /appdata/flink/plugins/ flink@${host}:/appdata/flink/plugins/
+done
+```
+
+> ⚠️ **关键**:Flink 的插件加载机制要求每个插件放在独立子目录中(`plugins/<plugin-name>/`),
+> 且目录名不能与其他插件冲突。把 JAR 直接丢在 `plugins/` 根目录下不会被加载。
+
+**S3 Checkpoint vs HDFS vs 本地文件系统对比**:
+
+| 维度 | S3 / MinIO | HDFS | 本地文件系统 |
+|---|---|---|---|
+| 部署复杂度 | 低(仅需装插件) | 高(NameNode/DataNode 集群) | 最低(无需额外组件) |
+| 成本 | 低(对象存储按需付费) | 中(需服务器集群) | 低但需共享存储 |
+| 跨机房容灾 | 原生支持(多区域 bucket 复制) | 需额外配置 HA | 不支持(单机/单机柜) |
+| Checkpoint 恢复速度 | 中(网络带宽瓶颈) | 快(高带宽) | 最快(本地磁盘) |
+| 适用规模 | 任意,尤其大规模生产 | 大规模生产(有 Hadoop 运维能力) | 本地开发 / 小规模测试 |
+
 ---
 
 ## 3. Flink 集群安装
@@ -339,6 +382,17 @@ execution.checkpointing.storage: filesystem
 state.checkpoints.dir: hdfs:///flink/checkpoints/
 state.savepoints.dir: hdfs:///flink/savepoints/
 
+# ====== S3 文件系统插件(可选,Checkpoint 用 S3/MinIO 时必须) ======
+# Flink 1.19 官方 S3 插件:flink-s3-fs-hadoop(推荐,兼容性好)
+# 安装方式见 §2.8,以下参数仅 flink-conf.yaml 配置层面可选设置,
+# 实际凭证也可通过作业 CLI 参数(见 §11.3.7)注入。
+# s3.access-key: AKIAXXXXXXXXXXXXXXXXX
+# s3.secret-key: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+# s3.endpoint: https://s3.amazonaws.com        # 或 http://minio-host:9000
+# s3.region: us-east-1                        # AWS 原生 S3 必填
+# s3.path-style-access: false                 # MinIO/S3 兼容服务需 true
+# s3.ssl.enabled: true                        # endpoint 用 http:// 时设 false
+
 # ====== 状态后端 ======
 state.backend: rocksdb
 state.backend.rocksdb.localdir: /appdata/flink/rocksdb
@@ -458,6 +512,48 @@ TM (16C/32G) → 4 slots → 每 slot 4C/8G
 | `max-concurrent` | 1 | 不允许并发 checkpoint |
 | `externalized-retention` | RETAIN_ON_CANCELLATION | 作业取消时保留 checkpoint |
 
+#### 5.2.4 Checkpoint 存储后端选择
+
+`state.checkpoints.dir` 支持三种 scheme,对应不同的存储后端:
+
+| scheme | 存储后端 | 安装前置 | 典型配置 |
+|---|---|---|---|
+| `file://` | 本地文件系统 / NFS / NAS | 无 | `file:///data/flink-checkpoints/` |
+| `hdfs://` | HDFS | Hadoop 集群 | `hdfs:///flink/checkpoints/` |
+| `s3://` | S3 / MinIO / S3 兼容存储 | flink-s3-fs-hadoop 插件(见 §2.8) | `s3://bucket-name/flink/checkpoints/` |
+
+**S3 存储后端的两种配置方式**:
+
+**方式 A:flink-conf.yaml(集群级,所有作业共享)**
+
+```yaml
+# /appdata/flink/conf/flink-conf.yaml
+state.checkpoints.dir: s3://my-bucket/flink/checkpoints/
+state.savepoints.dir: s3://my-bucket/flink/savepoints/
+s3.access-key: AKIAXXXXXXXXXXXXXXXXX
+s3.secret-key: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+s3.region: us-east-1
+```
+
+**方式 B:作业 CLI 参数注入(作业级,推荐,灵活且凭证不进 flink-conf.yaml)**
+
+```bash
+flink run ... \
+  --checkpoint-path s3://my-bucket/flink/checkpoints/agg5m-bj \
+  --s3-access-key AKIAXXXXXXXXXXXXXXXXX \
+  --s3-secret-key xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \
+  --s3-region us-east-1 \
+  # MinIO 示例:
+  # --s3-endpoint http://minio.internal:9000 \
+  # --s3-path-style true \
+  # --s3-ssl-enabled false
+```
+
+> 作业启动时 `Agg5mJob` 会检测 `--checkpoint-path` 是否以 `s3://` 开头,
+> 自动将 S3 参数注入 Flink Configuration。如果镜像缺少 S3 插件,会在
+> 首次 checkpoint 时报 `UnsupportedFileSystemSchemeException`,此时需
+> 按 §2.8 安装 flink-s3-fs-hadoop 插件。
+
 ---
 
 ## 6. 作业部署
@@ -545,7 +641,7 @@ scp target/flink-agg5m-starrocks-1.0.0.jar jm-1:/appdata/flink/jobs/
 | **窗口** | `--window-minutes` | `5` | tumbling event-time 窗口大小,不要改 |
 | | `--allowed-lateness-ms` | `30000` | 允许的事件时间乱序 |
 | | `--watermark-idleness-ms` | `60000` | subtask 空闲超时后标记 idle,防止卡死全局 watermark |
-| **容错** | `--checkpoint-path` | `hdfs:///flink/checkpoints/agg5m-bj` | Checkpoint 存储路径 |
+| **容错** | `--checkpoint-path` | `hdfs:///flink/checkpoints/agg5m-bj` | Checkpoint 存储路径,支持 `hdfs://` / `s3://` / `file://`,S3 配置见 §11.3.7 |
 | | `--checkpoint-interval-ms` | `60000` | Checkpoint 间隔,默认 60s |
 
 #### 6.3.2 按 sysid 分表提交(S 系统多租户)
@@ -717,6 +813,14 @@ hdfs dfs -ls /flink/checkpoints/agg5m-sz/
 
 # 清理旧 Checkpoint(Flink 会自动清理,通常无需手动)
 hdfs dfs -rm -r /flink/checkpoints/agg5m-sz/ckpt-000023
+
+# 列出 S3/MinIO 上的 Checkpoint(使用 aws cli 或 mc)
+aws s3 ls s3://my-bucket/flink/checkpoints/agg5m-sz/
+# 或用 MinIO mc 工具
+mc ls myminio/flink-checkpoints/agg5m-sz/
+
+# 清理 S3 Checkpoint
+aws s3 rm s3://my-bucket/flink/checkpoints/agg5m-sz/ckpt-000023 --recursive
 ```
 
 ### 7.2 Savepoint 管理
@@ -1200,10 +1304,46 @@ curl -s http://jm-1:8081/jobs/<job-id>/checkpoints | python3 -m json.tool
 |---|---|---|
 | `--window-minutes` | `5` | tumbling event-time 窗口大小(分钟),**不要修改** |
 | `--agg-parallelism` | `4` | 窗口聚合并行度,建议 = `source-parallelism` 避免 shuffle |
-| `--checkpoint-path` | `file:///tmp/flink-checkpoints` | Checkpoint 存储路径,生产用 `hdfs://` |
+| `--checkpoint-path` | `file:///tmp/flink-checkpoints` | Checkpoint 存储路径,生产用 `hdfs://` 或 `s3://` |
 | `--checkpoint-interval-ms` | `60000` | Checkpoint 间隔(ms),默认 60s |
 | `--allowed-lateness-ms` | `30000` | 允许的事件时间乱序(ms),默认 30s |
 | `--watermark-idleness-ms` | `60000` | watermark 空闲检测(ms),subtask 超过该时长无数据则标记 idle |
+
+#### 11.3.7 S3 Checkpoint 配置(仅 `--checkpoint-path` 使用 `s3://` scheme 时生效)
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--s3-access-key` | (空) | S3 Access Key。AWS IAM 用户或 MinIO 创建的 AK |
+| `--s3-secret-key` | (空) | S3 Secret Key。与 access key 配对使用 |
+| `--s3-endpoint` | (默认 AWS) | S3 endpoint 地址,**MinIO 必须指定**,如 `http://minio.internal:9000` |
+| `--s3-region` | (默认 AWS) | S3 region,AWS 原生 S3 需指定,如 `us-east-1` |
+| `--s3-path-style` | `false` | 是否使用 path-style access,**MinIO/S3 兼容服务必须设为 `true`** |
+| `--s3-ssl-enabled` | `true` | 是否启用 SSL,endpoint 是 `http://` 时设为 `false` |
+| `--s3-provider` | (空) | 凭证提供者,可选:`com.amazonaws.auth.EnvironmentVariableCredentialsProvider`(从环境变量读) 或 `com.amazonaws.auth.InstanceProfileCredentialsProvider`(EC2 metadata) |
+
+**MinIO 示例**:
+
+```bash
+--checkpoint-path s3://flink-checkpoints/agg5m-sz \
+  --s3-endpoint http://minio.internal:9000 \
+  --s3-access-key minioadmin \
+  --s3-secret-key minioadminpassword \
+  --s3-path-style true \
+  --s3-ssl-enabled false
+```
+
+**AWS S3 示例**:
+
+```bash
+--checkpoint-path s3://my-flink-bucket/checkpoints/agg5m-bj \
+  --s3-access-key AKIAXXXXXXXXXXXXXXXXX \
+  --s3-secret-key xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \
+  --s3-region ap-beijing-1
+```
+
+> `Agg5mJob` 会在启动时检测 `checkpointPath` 是否以 `s3://` 开头,
+> 自动将 S3 参数注入 Flink 作业级 Configuration。如果不使用 S3
+> checkpoint,这些参数可以不传。
 
 
 

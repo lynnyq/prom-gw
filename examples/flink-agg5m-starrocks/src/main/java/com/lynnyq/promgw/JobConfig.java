@@ -79,6 +79,17 @@ public class JobConfig {
     public long watermarkIdlenessMs = 60_000L;     // 60s
     public int aggParallelism = 4;
 
+    // S3 Checkpoint 配置(当 checkpointPath 使用 s3:// scheme 时生效)
+    // Flink S3 文件系统插件(flink-s3-fs-hadoop / flink-s3-fs-presto)使用的参数
+    // 文档:https://nightlies.apache.org/flink/flink-docs-release-1.19/docs/deployment/filesystems/s3/
+    public String s3AccessKey = "";          // s3.access-key
+    public String s3SecretKey = "";          // s3.secret-key
+    public String s3Endpoint = "";            // s3.endpoint  (格式:http://host:port 或 https://host:port)
+    public String s3Region = "";              // s3.region    (如:us-east-1)
+    public boolean s3PathStyle = false;       // s3.path-style-access  (MinIO/私有 S3 兼容服务需 true)
+    public boolean s3SslEnabled = true;       // s3.ssl.enabled  (endpoint 用 http:// 时需 false)
+    public String s3Provider = "";            // s3.amazonaws.com.credentials.provider(可选,如环境变量/EC2 metadata)
+
     /** fromArgs 从命令行参数解析配置,支持 --env local/prod 预设。 */
     public static JobConfig fromArgs(String[] args) {
         JobConfig cfg = new JobConfig();
@@ -193,6 +204,27 @@ public class JobConfig {
                     break;
                 case "--kafka-start-timestamp":
                     cfg.kafkaStartTimestamp = Long.parseLong(next(args, ++i));
+                    break;
+                case "--s3-access-key":
+                    cfg.s3AccessKey = next(args, ++i);
+                    break;
+                case "--s3-secret-key":
+                    cfg.s3SecretKey = next(args, ++i);
+                    break;
+                case "--s3-endpoint":
+                    cfg.s3Endpoint = next(args, ++i);
+                    break;
+                case "--s3-region":
+                    cfg.s3Region = next(args, ++i);
+                    break;
+                case "--s3-path-style":
+                    cfg.s3PathStyle = Boolean.parseBoolean(next(args, ++i));
+                    break;
+                case "--s3-ssl-enabled":
+                    cfg.s3SslEnabled = Boolean.parseBoolean(next(args, ++i));
+                    break;
+                case "--s3-provider":
+                    cfg.s3Provider = next(args, ++i);
                     break;
                 default:
                     // 忽略未知参数
