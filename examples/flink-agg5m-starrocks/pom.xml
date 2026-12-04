@@ -199,6 +199,14 @@
         </executions>
       </plugin>
 
+      <!-- 测试插件:必须显式指定 3.x,Maven 默认的 surefire 2.12.4 不支持 JUnit 5,
+           否则测试会被静默跳过(Tests run: 0) -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.2.5</version>
+      </plugin>
+
       <!-- 编译插件 -->
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
