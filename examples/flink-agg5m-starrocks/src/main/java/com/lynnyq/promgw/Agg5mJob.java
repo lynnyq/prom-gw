@@ -240,7 +240,10 @@ public class Agg5mJob {
             return;
         }
 
-        Configuration flinkConf = env.getConfiguration();
+        // Flink 1.19 起 env.getConfiguration() 返回只读的 ReadableConfig,不能再直接赋给
+        // Configuration。此处新建 Configuration 写入 s3.* 配置,最后通过 env.configure(...)
+        // 合并回作业级配置(内部为 addAll,不会覆盖已有配置项)。
+        Configuration flinkConf = new Configuration();
 
         // 必需:凭证(access key + secret key 或通过 provider 自动获取)
         if (!cfg.s3AccessKey.isEmpty()) {
@@ -265,6 +268,8 @@ public class Agg5mJob {
         if (!cfg.s3Provider.isEmpty()) {
             flinkConf.setString("s3.amazonaws.com.credentials.provider", cfg.s3Provider);
         }
+
+        env.configure(flinkConf);
 
         LOG.info("S3 checkpoint config injected: endpoint={}, region={}, pathStyle={}, ssl={}",
                 cfg.s3Endpoint.isEmpty() ? "(default)" : cfg.s3Endpoint,
