@@ -157,24 +157,42 @@ ls /appdata/flink/bin/flink   # 确认解压成功
 如果使用 S3、MinIO 或其他 S3 兼容对象存储作为 Checkpoint/Savepoint 后端,
 必须安装 Flink S3 文件系统插件,否则 checkpoint 时会报 `UnsupportedFileSystemSchemeException: scheme 's3'`。
 
-**推荐插件**:`flink-s3-fs-hadoop`(兼容性最好,Flink 1.19 内置 flink-shaded-hadoop-2 依赖)
+**推荐插件**:`flink-s3-fs-hadoop`(兼容性最好,Flink 1.19 版本自带,是一个 fat jar 已包含 Hadoop S3A + AWS SDK 全部依赖)
+
+**本仓库已预置 S3 插件 JAR**,位于 `deploy/flink/plugins/` 目录:
+
+```
+deploy/flink/plugins/
+├── s3-fs-hadoop/
+│   └── flink-s3-fs-hadoop-1.19.2.jar   # 30MB,已 shaded hadoop-aws + aws-java-sdk
+└── s3-fs-presto/
+    └── flink-s3-fs-presto-1.19.2.jar   # 93MB,备选实现
+```
 
 ```bash
-# 下载 Flink S3 Hadoop 插件(与 Flink 版本严格对应)
 cd /appdata/flink
 mkdir -p plugins/s3-fs-hadoop
 
-# 方法 A:从 Maven Central 下载
+# 方法 A:从仓库 deploy 目录本地安装(推荐,与 Flink 版本严格对应)
+cp /path/to/prom-gw/deploy/flink/plugins/s3-fs-hadoop/flink-s3-fs-hadoop-1.19.2.jar \
+   /appdata/flink/plugins/s3-fs-hadoop/
+
+# 方法 B:从 Maven Central 下载
 wget https://repo1.maven.org/maven2/org/apache/flink/flink-s3-fs-hadoop/1.19.2/flink-s3-fs-hadoop-1.19.2.jar \
   -O plugins/s3-fs-hadoop/flink-s3-fs-hadoop-1.19.2.jar
 
-# 方法 B:如果使用 presto 实现(备选)
-# wget https://repo1.maven.org/maven2/org/apache/flink/flink-s3-fs-presto/1.19.2/flink-s3-fs-presto-1.19.2.jar \
-#   -O plugins/s3-fs-presto/flink-s3-fs-presto-1.19.2.jar
+# 方法 C:如果使用 presto 实现(备选,性能略优但兼容性稍差)
+# mkdir -p plugins/s3-fs-presto
+# cp /path/to/prom-gw/deploy/flink/plugins/s3-fs-presto/flink-s3-fs-presto-1.19.2.jar \
+#    /appdata/flink/plugins/s3-fs-presto/
 
 # 验证插件目录结构(Flink 插件必须放在 plugins/<plugin-name>/ 子目录下)
 ls plugins/s3-fs-hadoop/
 # 期望:flink-s3-fs-hadoop-1.19.2.jar
+
+# 验证 JAR 是 fat jar(已包含 hadoop-aws + aws-java-sdk 依赖)
+jar tf plugins/s3-fs-hadoop/flink-s3-fs-hadoop-1.19.2.jar | grep "com/amazonaws/services/s3/S3.class"
+# 期望有输出,证明 AWS SDK 已打包
 
 # 分发到所有节点
 for host in jm-2 tm-1 tm-2 tm-3 tm-4 tm-5 tm-6; do
@@ -184,6 +202,21 @@ done
 
 > ⚠️ **关键**:Flink 的插件加载机制要求每个插件放在独立子目录中(`plugins/<plugin-name>/`),
 > 且目录名不能与其他插件冲突。把 JAR 直接丢在 `plugins/` 根目录下不会被加载。
+
+> ⚠️ **版本严格对应**:S3 插件版本必须与 Flink 主程序版本完全一致。Flink 1.19.2 不能混用 1.19.1
+> 或 1.20.x 的 S3 插件 JAR,否则会因类加载器隔离导致 `NoSuchMethodError` 或 `ClassNotFoundException`。
+
+**S3 Hadoop 插件 vs Presto 插件对比**:
+
+| 维度 | flink-s3-fs-hadoop(推荐) | flink-s3-fs-presto |
+|---|---|---|
+| 实现 | 基于 Hadoop S3A | 基于 Presto Hive Connector |
+| fat jar 大小 | 30MB | 93MB |
+| 依赖 | shaded 了 hadoop-aws + aws-java-sdk | shaded 了 presto 全套 + aws-java-sdk v2 |
+| MinIO 兼容 | 完美支持 | 需要配置 s3.path-style-access=true |
+| 性能 | 标准 | Presto 直连协议略快 |
+| 凭证方式 | s3.access-key / s3.secret-key / s3.amazonaws.com.credentials.provider | s3.access-key-id / s3.secret-key / s3.credentials-provider |
+| Flink 配置前缀 | `s3.*` | `s3.*`(同前缀,但 provider 类名不同) |
 
 **S3 Checkpoint vs HDFS vs 本地文件系统对比**:
 
@@ -296,12 +329,22 @@ echo 3 > /data/zookeeper/myid   # zk-3
 high-availability: org.apache.flink.runtime.highavailability.zookeeper.ZooKeeperHaServices
 high-availability.zookeeper.quorum: zk-1:2181,zk-2:2181,zk-3:2181
 high-availability.zookeeper.path.root: /flink
-high-availability.storageDir: hdfs:///flink/ha/
+# HA metadata 存储:支持 hdfs:// 和 s3:// scheme(S3 需安装 §2.8 的 S3 插件)
+# 推荐用 S3 实现跨机房容灾
+high-availability.storageDir: s3://my-bucket/flink/ha/cluster-sz/
+# high-availability.storageDir: hdfs:///flink/ha/          # HDFS 方案
+# high-availability.storageDir: file:///data/flink/ha/     # 本地/NFS 方案
+
 high-availability.cluster-id: /cluster-sz
 
 # JM 故障后自动恢复
 jobmanager.execution.failover-strategy: region
 ```
+
+> **storageDir 说明**:Flink HA 的 storageDir 存储 JM 的元数据(JobGraph、CompletedCheckpoint 指针等),
+> 数据量很小(每个集群 < 1MB)但 **必须持久化**,否则 JM Standby 无法从 Active 接管。
+> 推荐使用 S3 存储以获得跨机房容灾能力。如果使用 S3 作为 storageDir,
+> 必须确保所有节点都已按 §2.8 安装 S3 文件系统插件。
 
 ### 4.3 HA 验证
 
@@ -382,16 +425,26 @@ execution.checkpointing.storage: filesystem
 state.checkpoints.dir: hdfs:///flink/checkpoints/
 state.savepoints.dir: hdfs:///flink/savepoints/
 
-# ====== S3 文件系统插件(可选,Checkpoint 用 S3/MinIO 时必须) ======
-# Flink 1.19 官方 S3 插件:flink-s3-fs-hadoop(推荐,兼容性好)
-# 安装方式见 §2.8,以下参数仅 flink-conf.yaml 配置层面可选设置,
-# 实际凭证也可通过作业 CLI 参数(见 §11.3.7)注入。
+# ====== S3 文件系统插件(可选,Checkpoint/Savepoint/HA storageDir 用 S3/MinIO 时必须) ======
+# Flink 1.19 官方 S3 插件:flink-s3-fs-hadoop(推荐,兼容性好,已 shaded hadoop-aws + aws-java-sdk)
+# 安装方式见 §2.8(从 deploy/flink/plugins/s3-fs-hadoop/ 本地复制或 Maven Central 下载)。
+# 以下参数可选设置,实际凭证也可通过作业 CLI 参数(见 §11.3.7)注入,
+# 或通过 AWS IAM Role / InstanceProfileCredentialsProvider 自动获取。
+#
+# === AWS 原生 S3 示例 ===
 # s3.access-key: AKIAXXXXXXXXXXXXXXXXX
 # s3.secret-key: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-# s3.endpoint: https://s3.amazonaws.com        # 或 http://minio-host:9000
-# s3.region: us-east-1                        # AWS 原生 S3 必填
-# s3.path-style-access: false                 # MinIO/S3 兼容服务需 true
-# s3.ssl.enabled: true                        # endpoint 用 http:// 时设 false
+# s3.endpoint: https://s3.amazonaws.com
+# s3.region: ap-beijing-1                    # AWS 原生 S3 必填,如 ap-southeast-1
+# s3.path-style-access: false
+# s3.ssl.enabled: true
+#
+# === MinIO 示例 ===
+# s3.access-key: minioadmin
+# s3.secret-key: minioadminpassword
+# s3.endpoint: http://minio.internal:9000    # MinIO 必须指定 endpoint
+# s3.path-style-access: true                  # MinIO 和多数 S3 兼容服务必须 true
+# s3.ssl.enabled: false                       # endpoint 是 http:// 时必须 false
 
 # ====== 状态后端 ======
 state.backend: rocksdb
@@ -411,7 +464,10 @@ high-availability: org.apache.flink.runtime.highavailability.zookeeper.ZooKeeper
 high-availability.zookeeper.quorum: zk-1:2181,zk-2:2181,zk-3:2181
 high-availability.zookeeper.path.root: /flink
 high-availability.zookeeper.client.acl: open
-high-availability.storageDir: hdfs:///flink/ha/
+# HA metadata 存储:S3 方案(推荐跨机房容灾,需安装 §2.8 S3 插件)
+high-availability.storageDir: s3://my-bucket/flink/ha/cluster-sz/
+# high-availability.storageDir: hdfs:///flink/ha/          # HDFS 方案
+# high-availability.storageDir: file:///data/flink/ha/     # 本地/NFS 方案
 high-availability.cluster-id: /cluster-sz
 
 # ====== 故障恢复 ======
@@ -1345,7 +1401,87 @@ curl -s http://jm-1:8081/jobs/<job-id>/checkpoints | python3 -m json.tool
 > 自动将 S3 参数注入 Flink 作业级 Configuration。如果不使用 S3
 > checkpoint,这些参数可以不传。
 
+### 11.4 deploy/flink 目录资源清单
 
+本仓库 `deploy/flink/` 预置了 Flink 集群部署所需的 S3 文件系统插件 JAR,
+与 Flink 1.19.2 严格版本对应:
+
+```
+deploy/flink/
+└── plugins/
+    ├── s3-fs-hadoop/
+    │   └── flink-s3-fs-hadoop-1.19.2.jar     # 推荐,Hadoop S3A 实现,30MB fat jar
+    └── s3-fs-presto/
+        └── flink-s3-fs-presto-1.19.2.jar     # 备选,Presto 实现,93MB fat jar
+```
+
+**S3 插件依赖组成**(flink-s3-fs-hadoop-1.19.2.jar fat jar 内部已包含):
+
+| 依赖 | 版本 | 说明 |
+|---|---|---|
+| hadoop-aws | 3.3.x(随 Flink shaded) | Hadoop S3A 文件系统实现 |
+| aws-java-sdk | 1.12.x | AWS SDK v1(用于 S3 客户端) |
+| jackson-databind | 2.x | AWS SDK 依赖的 JSON 序列化 |
+| httpclient | 4.x | AWS SDK 依赖的 HTTP 客户端 |
+| netty | 4.x | HTTP 传输层 |
+| joda-time | 2.x | AWS 签名时戳处理 |
+
+> **注意**:以上所有依赖都已 shaded 进 flink-s3-fs-hadoop-1.19.2.jar,
+> 部署时只需要拷贝这一个 JAR 到目标节点的 `plugins/s3-fs-hadoop/` 目录,
+> 不需要额外下载其他 JAR。
+
+### 11.5 S3 插件快速验证命令
+
+集群部署完成后,在目标节点上执行以下命令验证 S3 插件是否正确安装:
+
+```bash
+# 1. 检查插件文件是否存在且目录结构正确
+ls -la /appdata/flink/plugins/s3-fs-hadoop/flink-s3-fs-hadoop-1.19.2.jar
+# 期望:文件存在,大小约 30MB
+
+# 2. 检查 JAR 是否是 fat jar(关键:必须包含 AWS SDK)
+jar tf /appdata/flink/plugins/s3-fs-hadoop/flink-s3-fs-hadoop-1.19.2.jar \
+  | grep -c "com/amazonaws/services/s3/S3.class"
+# 期望:输出 >= 1(包含 AWS SDK v1)
+
+jar tf /appdata/flink/plugins/s3-fs-hadoop/flink-s3-fs-hadoop-1.19.2.jar \
+  | grep -c "org/apache/hadoop/fs/s3a/S3AFileSystem.class"
+# 期望:输出 >= 1(包含 Hadoop S3A 实现)
+
+# 3. 验证 Flink 能识别 s3:// scheme(启动集群后在 JM 节点执行)
+# 方式 A:提交一个临时作业测试 checkpoint 路径
+/appdata/flink/bin/flink run -d \
+  -c org.apache.flink.examples.java.wordcount.WordCount \
+  /appdata/flink/examples/batch/WordCount.jar \
+  --checkpoint-path s3://my-bucket/flink-test/wordcount \
+  --s3-endpoint http://minio.internal:9000 \
+  --s3-access-key minioadmin \
+  --s3-secret-key minioadminpassword \
+  --s3-path-style true \
+  --s3-ssl-enabled false
+# 提交成功说明 S3 插件工作正常;报 UnsupportedFileSystemSchemeException 说明插件缺失或未加载
+
+# 4. 列出 S3 上的测试 checkpoint(使用 aws cli 或 mc)
+aws s3 ls s3://my-bucket/flink-test/wordcount/
+# 或 MinIO mc
+mc ls myminio/flink-test/wordcount/
+
+# 5. 清理测试数据
+aws s3 rm s3://my-bucket/flink-test/ --recursive
+```
+
+### 11.6 常见问题排查(S3 相关)
+
+| 现象 | 根因 | 解决方案 |
+|---|---|---|
+| `UnsupportedFileSystemSchemeException: scheme 's3'` | S3 文件系统插件未安装或目录结构错误 | 按 §2.8 安装 flink-s3-fs-hadoop,确保 JAR 在 `plugins/s3-fs-hadoop/` 子目录下 |
+| `ClassNotFoundException: org.apache.hadoop.fs.s3a.S3AFileSystem` | S3 插件 JAR 被破坏或版本不匹配 | 重新从 deploy 目录拷贝对应版本的 JAR |
+| `NoSuchMethodError: com.amazonaws.services.s3.AmazonS3` | 类加载器冲突(多份 AWS SDK) | 确保只装一个 S3 插件(hadoop 或 presto),不要同时装 |
+| `403 AccessDenied` | AK/SK 错误或 bucket 权限不足 | 检查 s3.access-key / s3.secret-key,验证 bucket policy |
+| `SignatureDoesNotMatch` | MinIO/S3 兼容服务的 path-style 未开启 | 设置 `s3.path-style-access: true` |
+| `BucketNotFoundException` | MinIO endpoint + path-style 配置问题 | 检查 `s3.endpoint` 是否正确,是否需要加端口(如 `http://minio:9000`) |
+| Checkpoint 卡在 `IN_PROGRESS` | S3 endpoint 网络不通 | `telnet minio.internal 9000` 或 `curl http://minio.internal:9000/minio/health/live` |
+| `s3://` 写入成功但恢复失败 | S3 插件和 Flink 版本不一致 | 确保 flink-s3-fs-hadoop-1.19.2.jar 与 Flink 主程序 1.19.2 完全对应 |
 
 ---
 

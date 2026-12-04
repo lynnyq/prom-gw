@@ -46,5 +46,6 @@ configs/tokens.prod.yaml
 target/
 dependency-reduced-pom.xml
 *.class
+# 忽略所有 JAR,包括下载的 Flink S3 文件系统插件依赖
 *.jar
 
