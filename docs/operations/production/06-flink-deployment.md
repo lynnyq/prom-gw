@@ -154,8 +154,9 @@ ls /appdata/flink/bin/flink   # 确认解压成功
 
 ### 2.8 安装 S3 文件系统插件(可选,Checkpoint 用 S3/MinIO 时)
 
-如果使用 S3、MinIO 或其他 S3 兼容对象存储作为 Checkpoint/Savepoint 后端,
+如果使用 S3、MinIO、华为 OceanStor Pacific 或其他 S3 兼容对象存储作为 Checkpoint/Savepoint 后端,
 必须安装 Flink S3 文件系统插件,否则 checkpoint 时会报 `UnsupportedFileSystemSchemeException: scheme 's3'`。
+华为 Pacific 的完整接入步骤(存储侧准备、path-style、证书、配置下发)见 §2.9。
 
 **推荐插件**:`flink-s3-fs-hadoop`(兼容性最好,Flink 1.19 版本自带,是一个 fat jar 已包含 Hadoop S3A + AWS SDK 全部依赖)
 
@@ -215,7 +216,7 @@ done
 | 依赖 | shaded 了 hadoop-aws + aws-java-sdk | shaded 了 presto 全套 + aws-java-sdk v2 |
 | MinIO 兼容 | 完美支持 | 需要配置 s3.path-style-access=true |
 | 性能 | 标准 | Presto 直连协议略快 |
-| 凭证方式 | s3.access-key / s3.secret-key / s3.amazonaws.com.credentials.provider | s3.access-key-id / s3.secret-key / s3.credentials-provider |
+| 凭证方式 | s3.access-key / s3.secret-key / s3.aws.credentials.provider | s3.access-key-id / s3.secret-key / s3.credentials-provider |
 | Flink 配置前缀 | `s3.*` | `s3.*`(同前缀,但 provider 类名不同) |
 
 **S3 Checkpoint vs HDFS vs 本地文件系统对比**:
@@ -227,6 +228,100 @@ done
 | 跨机房容灾 | 原生支持(多区域 bucket 复制) | 需额外配置 HA | 不支持(单机/单机柜) |
 | Checkpoint 恢复速度 | 中(网络带宽瓶颈) | 快(高带宽) | 最快(本地磁盘) |
 | 适用规模 | 任意,尤其大规模生产 | 大规模生产(有 Hadoop 运维能力) | 本地开发 / 小规模测试 |
+
+### 2.9 华为 OceanStor Pacific 对象存储接入(standalone Checkpoint 后端)
+
+华为 OceanStor Pacific(太平洋)分布式存储通过对象服务提供 S3 兼容接口,可直接作为
+standalone 集群的 Checkpoint / Savepoint / HA storageDir 后端。Flink 侧仍使用 §2.8 的
+`flink-s3-fs-hadoop` 插件直连,**不需要**安装 Hadoop、OBS 客户端,也不需要挂载文件系统。
+
+> 若使用华为云 OBS(而非本地 Pacific 集群):endpoint 换成 `https://obs.<region>.myhuaweicloud.com`,
+> 其余配置项完全一致。
+
+#### 2.9.1 存储侧准备
+
+| 步骤 | 操作 | 说明 |
+|---|---|---|
+| 1 | 创建对象用户并生成 AK/SK | Flink 使用该 AK/SK 直连 S3 接口 |
+| 2 | 创建桶 `flink-checkpoints` | 建议 Checkpoint/Savepoint 单独用一个桶 |
+| 3 | 桶策略授权 | 至少 `ListBucket`、`GetBucketLocation`、`PutObject`、`GetObject`、`DeleteObject`、`AbortMultipartUpload` |
+| 4 | 记录对象服务 endpoint | 形如 `https://<Pacific 对象服务 VIP>:<端口>` |
+| 5 | 放通网络 | **JM 和所有 TM** 到 endpoint 端口的 TCP 连通(通常 443) |
+
+#### 2.9.2 两个硬性要求
+
+1. **必须 path-style**:Pacific 不提供 `<bucket>.<endpoint>` 的泛域名解析,必须使用
+   `https://<endpoint>/<bucket>/<key>` 形式,否则会报
+   `UnknownHostException: flink-checkpoints.<endpoint>`。
+2. **必须显式指定 region**:不配置时 Hadoop S3A 建连后会先发 `GetBucketLocation` 探测区域
+   (`getBucketRegion`)。Pacific 没有标准 AWS region 语义,该探测可能返回异常值或直接失败,
+   表现为初始化阶段报错、checkpoint 无法启动。配置任意非空的 `s3.endpoint.region` 即可跳过探测。
+
+#### 2.9.3 连通性与权限自检(在 JM 节点执行)
+
+接入 Flink 之前,先用 `curl` + `aws cli` 把网络和权限单独验证掉(AK/SK 通过
+`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量或 `aws configure` 提供):
+
+```bash
+# 1. 端口连通(endpoint 是自签证书时用 -k)
+curl -sk -o /dev/null -w "%{http_code}\n" https://10.0.8.10:8443
+
+# 2. 验证 AK/SK + path-style + 桶权限(不依赖 Flink)
+#    自签证书场景给 aws cli 追加 --no-verify-ssl
+aws --endpoint-url https://10.0.8.10:8443 s3 ls s3://flink-checkpoints/
+aws --endpoint-url https://10.0.8.10:8443 s3 cp /etc/hostname s3://flink-checkpoints/_probe
+aws --endpoint-url https://10.0.8.10:8443 s3 rm s3://flink-checkpoints/_probe
+```
+
+> 第 2 步失败时先在存储侧 / 网络侧解决,不要直接去调 Flink 配置。
+
+#### 2.9.4 自签证书(HTTPS 场景)
+
+Pacific 对象接口通常使用自签或私有 CA 证书。Flink 不支持跳过证书校验,必须把 CA 导入
+JM/TM 所用 JDK 的 truststore:
+
+```bash
+# 生成 truststore(只需执行一次,然后在所有节点分发)
+keytool -importcert -noprompt -alias pacific-ca \
+  -file /path/to/pacific-ca.crt \
+  -keystore /appdata/flink/conf/pacific-truststore.jks \
+  -storepass changeit
+
+# 分发给所有节点
+for host in jm-2 tm-1 tm-2 tm-3 tm-4 tm-5 tm-6; do
+    rsync -avz /appdata/flink/conf/pacific-truststore.jks flink@${host}:/appdata/flink/conf/
+done
+```
+
+在 §5.1 的 `env.java.opts.all` 末尾追加两行:
+
+```yaml
+  -Djavax.net.ssl.trustStore=/appdata/flink/conf/pacific-truststore.jks
+  -Djavax.net.ssl.trustStorePassword=changeit
+```
+
+#### 2.9.5 配置下发与重启(standalone 关键步骤)
+
+```bash
+# 1. 按 §5.1 "华为 OceanStor Pacific" 段补齐 flink-conf.yaml
+vi /appdata/flink/conf/flink-conf.yaml
+
+# 2. 分发配置和 S3 插件到所有节点(standalone 集群 JM/TM 必须完全一致)
+for host in jm-2 tm-1 tm-2 tm-3 tm-4 tm-5 tm-6; do
+    rsync -avz /appdata/flink/conf/flink-conf.yaml flink@${host}:/appdata/flink/conf/
+    rsync -avz /appdata/flink/plugins/ flink@${host}:/appdata/flink/plugins/
+done
+
+# 3. 必须重启整个集群(flink-conf.yaml 只在进程启动时加载一次)
+/appdata/flink/bin/stop-cluster.sh
+/appdata/flink/bin/start-cluster.sh
+```
+
+> ⚠️ **standalone(session)模式的核心约束**:CheckpointCoordinator 运行在 JM 上,
+> 它使用的 `FileSystem` 由 **集群级** `flink-conf.yaml` 创建。作业提交时的
+> `--s3-access-key` / `--s3-endpoint` 等参数只写入作业 Configuration,**无法替代**
+> 集群级配置,这也是"参数都传了但 JM 仍报 `No AWS Credentials provided`"的根本原因。
+> 凭证必须落在所有节点的 `flink-conf.yaml` 中。
 
 ---
 
@@ -330,8 +425,8 @@ high-availability: org.apache.flink.runtime.highavailability.zookeeper.ZooKeeper
 high-availability.zookeeper.quorum: zk-1:2181,zk-2:2181,zk-3:2181
 high-availability.zookeeper.path.root: /flink
 # HA metadata 存储:支持 hdfs:// 和 s3:// scheme(S3 需安装 §2.8 的 S3 插件)
-# 推荐用 S3 实现跨机房容灾
-high-availability.storageDir: s3://my-bucket/flink/ha/cluster-sz/
+# 推荐用 S3 实现跨机房容灾;华为 Pacific 的凭证/endpoint 同样写在 flink-conf.yaml,见 §2.9 与 §5.1
+high-availability.storageDir: s3://flink-checkpoints/flink/ha/cluster-sz/
 # high-availability.storageDir: hdfs:///flink/ha/          # HDFS 方案
 # high-availability.storageDir: file:///data/flink/ha/     # 本地/NFS 方案
 
@@ -422,29 +517,51 @@ execution.checkpointing.min-pause: 30000  # 两次 checkpoint 最小间隔 30s
 execution.checkpointing.max-concurrent-checkpoints: 1
 execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
 execution.checkpointing.storage: filesystem
+# 本地文件系统 / NFS 方案:
+# state.checkpoints.dir: file:///appdata/flink/checkpoints/
+# state.savepoints.dir: file:///appdata/flink/savepoints/
+# HDFS 方案:
 state.checkpoints.dir: hdfs:///flink/checkpoints/
 state.savepoints.dir: hdfs:///flink/savepoints/
+# S3 兼容对象存储方案(华为 Pacific / OBS / MinIO / AWS):
+# state.checkpoints.dir: s3://flink-checkpoints/checkpoints/agg5m-sz/
+# state.savepoints.dir: s3://flink-checkpoints/savepoints/
 
-# ====== S3 文件系统插件(可选,Checkpoint/Savepoint/HA storageDir 用 S3/MinIO 时必须) ======
+# ====== S3 文件系统插件(Checkpoint/Savepoint/HA storageDir 用 S3 时必须) ======
 # Flink 1.19 官方 S3 插件:flink-s3-fs-hadoop(推荐,兼容性好,已 shaded hadoop-aws + aws-java-sdk)
-# 安装方式见 §2.8(从 deploy/flink/plugins/s3-fs-hadoop/ 本地复制或 Maven Central 下载)。
-# 以下参数可选设置,实际凭证也可通过作业 CLI 参数(见 §11.3.7)注入,
-# 或通过 AWS IAM Role / InstanceProfileCredentialsProvider 自动获取。
+# 安装方式见 §2.8;华为 Pacific 接入步骤见 §2.9,参数说明见 §5.2.5。
+#
+# Flink 1.19 插件对 S3 配置的处理:
+#   - s3.access-key / s3.secret-key / s3.endpoint / s3.path-style-access 由 Flink 显式映射为 fs.s3a.*
+#   - 其余 s3.* / s3a.* / fs.s3a.* 前缀项原样透传给 Hadoop S3A(如 s3.endpoint.region、fs.s3a.bucket.probe)
+# 注意:
+#   - 是 s3.path-style-access(连字符),不是 s3.path.style.access
+#   - 不要配 s3.ssl.enabled / s3.region:插件不识别这两项,会被改写成
+#     fs.s3a.ssl.enabled / fs.s3a.region 后忽略。SSL 由 endpoint 的 scheme 决定,
+#     region 请用 s3.endpoint.region
+#   - standalone(session)模式下这些项必须写在集群级 flink-conf.yaml,作业级
+#     --s3-* 参数无法替代(见 §11.3.7)
+#
+# === 华为 OceanStor Pacific / 华为云 OBS 示例 ===
+# s3.endpoint: https://10.0.8.10:8443         # Pacific 对象服务 VIP,必须带协议和端口
+# s3.access-key: <AK>
+# s3.secret-key: <SK>
+# s3.path-style-access: true                  # Pacific/OBS 必须 true(无泛域名解析)
+# s3.endpoint.region: cn-north-1              # 非空即可,用于跳过 AWS GetBucketRegion 探测
+# fs.s3a.bucket.probe: 0                      # 关闭 bucket 存在性探测,少一次 HEAD 请求
 #
 # === AWS 原生 S3 示例 ===
 # s3.access-key: AKIAXXXXXXXXXXXXXXXXX
 # s3.secret-key: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-# s3.endpoint: https://s3.amazonaws.com
-# s3.region: ap-beijing-1                    # AWS 原生 S3 必填,如 ap-southeast-1
+# s3.endpoint: https://s3.ap-southeast-1.amazonaws.com
+# s3.endpoint.region: ap-southeast-1
 # s3.path-style-access: false
-# s3.ssl.enabled: true
 #
 # === MinIO 示例 ===
 # s3.access-key: minioadmin
 # s3.secret-key: minioadminpassword
-# s3.endpoint: http://minio.internal:9000    # MinIO 必须指定 endpoint
+# s3.endpoint: http://minio.internal:9000     # MinIO 必须指定 endpoint
 # s3.path-style-access: true                  # MinIO 和多数 S3 兼容服务必须 true
-# s3.ssl.enabled: false                       # endpoint 是 http:// 时必须 false
 
 # ====== 状态后端 ======
 state.backend: rocksdb
@@ -465,7 +582,7 @@ high-availability.zookeeper.quorum: zk-1:2181,zk-2:2181,zk-3:2181
 high-availability.zookeeper.path.root: /flink
 high-availability.zookeeper.client.acl: open
 # HA metadata 存储:S3 方案(推荐跨机房容灾,需安装 §2.8 S3 插件)
-high-availability.storageDir: s3://my-bucket/flink/ha/cluster-sz/
+high-availability.storageDir: s3://flink-checkpoints/flink/ha/cluster-sz/
 # high-availability.storageDir: hdfs:///flink/ha/          # HDFS 方案
 # high-availability.storageDir: file:///data/flink/ha/     # 本地/NFS 方案
 high-availability.cluster-id: /cluster-sz
@@ -580,35 +697,71 @@ TM (16C/32G) → 4 slots → 每 slot 4C/8G
 
 **S3 存储后端的两种配置方式**:
 
-**方式 A:flink-conf.yaml(集群级,所有作业共享)**
+**方式 A:flink-conf.yaml(集群级,standalone 模式唯一有效方式)**
 
 ```yaml
 # /appdata/flink/conf/flink-conf.yaml
-state.checkpoints.dir: s3://my-bucket/flink/checkpoints/
-state.savepoints.dir: s3://my-bucket/flink/savepoints/
-s3.access-key: AKIAXXXXXXXXXXXXXXXXX
-s3.secret-key: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-s3.region: us-east-1
+state.checkpoints.dir: s3://flink-checkpoints/checkpoints/agg5m-bj/
+state.savepoints.dir: s3://flink-checkpoints/savepoints/
+s3.endpoint: https://10.0.8.10:8443
+s3.access-key: <AK>
+s3.secret-key: <SK>
+s3.path-style-access: true
+s3.endpoint.region: cn-north-1
 ```
 
-**方式 B:作业 CLI 参数注入(作业级,推荐,灵活且凭证不进 flink-conf.yaml)**
+**方式 B:作业 CLI 参数注入(作业级,仅适用于 local 模式调试)**
 
 ```bash
 flink run ... \
-  --checkpoint-path s3://my-bucket/flink/checkpoints/agg5m-bj \
-  --s3-access-key AKIAXXXXXXXXXXXXXXXXX \
-  --s3-secret-key xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \
-  --s3-region us-east-1 \
-  # MinIO 示例:
-  # --s3-endpoint http://minio.internal:9000 \
-  # --s3-path-style true \
-  # --s3-ssl-enabled false
+  --checkpoint-path s3://flink-checkpoints/checkpoints/agg5m-bj \
+  --s3-endpoint https://10.0.8.10:8443 \
+  --s3-access-key <AK> \
+  --s3-secret-key <SK> \
+  --s3-path-style true
 ```
 
-> 作业启动时 `Agg5mJob` 会检测 `--checkpoint-path` 是否以 `s3://` 开头,
-> 自动将 S3 参数注入 Flink Configuration。如果镜像缺少 S3 插件,会在
-> 首次 checkpoint 时报 `UnsupportedFileSystemSchemeException`,此时需
-> 按 §2.8 安装 flink-s3-fs-hadoop 插件。
+> ⚠️ **standalone(session)模式必须用方式 A**。CheckpointCoordinator 在 JM 上,
+> JM 的 `FileSystem` 由集群级 `flink-conf.yaml` 创建,作业级 `--s3-*` 参数不会进入
+> JM 的 FileSystem 初始化流程,表现为 checkpoint 一触发就失败并报
+> `NoAuthWithAWSException: No AWS Credentials provided`。方式 B 仅用于 local 模式调试。
+>
+> 作业启动时 `Agg5mJob` 会检测 `--checkpoint-path` 是否以 `s3://` 开头并注入上述参数;
+> 如果缺少 S3 插件,会在首次 checkpoint 时报 `UnsupportedFileSystemSchemeException`,
+> 需按 §2.8 安装 flink-s3-fs-hadoop 插件。
+
+#### 5.2.5 华为 OceanStor Pacific 配置要点
+
+接入步骤(创建桶、授权、证书、分发)见 §2.9,本节只说明参数含义与调优:
+
+| 配置项 | 推荐值 | 说明 |
+|---|---|---|
+| `s3.endpoint` | `https://<VIP>:<端口>` | 必须带协议和端口;Pacific 不提供 DNS 泛解析 |
+| `s3.access-key` / `s3.secret-key` | 对象用户的 AK/SK | 三项(endpoint + AK + SK)必须同时出现在 flink-conf.yaml |
+| `s3.path-style-access` | `true` | 必须;否则请求发往 `<bucket>.<endpoint>` 导致 `UnknownHostException` |
+| `s3.endpoint.region` | 任意非空值,如 `cn-north-1` | 跳过 `GetBucketRegion` 探测,避免初始化阶段失败 |
+| `fs.s3a.bucket.probe` | `0` | 关闭 bucket 存在性探测,减少一次 HEAD 请求 |
+| `fs.s3a.connection.timeout` | `60000` | 跨机房或存储侧较慢时调大 |
+| `fs.s3a.connection.request.timeout` | `300000` | 大 state 上传/下载时调大 |
+| `fs.s3a.attempts.maximum` | `5` | 网络抖动重试次数 |
+| `fs.s3a.multipart.size` | `64MB`(默认) | 分片大小;Pacific 单对象上限 10000 分片,64MB × 10000 ≈ 640GB,单次 checkpoint 不会触及 |
+| `fs.s3a.signing-algorithm` | 不配置(SigV4) | 仅当 Pacific 版本只支持 V2 签名时设为 `S3SignerType` |
+
+**最小权限集**(桶策略):
+
+```
+s3:ListBucket          s3:GetBucketLocation
+s3:PutObject           s3:GetObject
+s3:DeleteObject        s3:AbortMultipartUpload
+```
+
+**验证 checkpoint 真正落盘**:
+
+```bash
+# 作业跑满一个 checkpoint 周期(默认 60s)后执行
+aws --endpoint-url https://10.0.8.10:8443 s3 ls s3://flink-checkpoints/checkpoints/agg5m-sz/
+# 期望:看到 chk-<n> 目录,且 Flink Web UI 的 Checkpoints 页显示 Completed
+```
 
 ---
 
@@ -872,6 +1025,8 @@ hdfs dfs -rm -r /flink/checkpoints/agg5m-sz/ckpt-000023
 
 # 列出 S3/MinIO 上的 Checkpoint(使用 aws cli 或 mc)
 aws s3 ls s3://my-bucket/flink/checkpoints/agg5m-sz/
+# 华为 Pacific 需显式指定 endpoint
+aws --endpoint-url https://10.0.8.10:8443 s3 ls s3://flink-checkpoints/checkpoints/agg5m-sz/
 # 或用 MinIO mc 工具
 mc ls myminio/flink-checkpoints/agg5m-sz/
 
@@ -1367,15 +1522,19 @@ curl -s http://jm-1:8081/jobs/<job-id>/checkpoints | python3 -m json.tool
 
 #### 11.3.7 S3 Checkpoint 配置(仅 `--checkpoint-path` 使用 `s3://` scheme 时生效)
 
+> ⚠️ 本节参数只写入**作业级** Configuration,不适用于 standalone(session)集群的
+> CheckpointCoordinator。JM 上创建 FileSystem 用的是集群级 `flink-conf.yaml`,
+> 生产环境请按 §5.1 配置 S3 项并重启集群(见 §2.9.5),本节参数仅用于 local 模式调试。
+
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--s3-access-key` | (空) | S3 Access Key。AWS IAM 用户或 MinIO 创建的 AK |
+| `--s3-access-key` | (空) | S3 Access Key。AWS IAM 用户、MinIO 或 Pacific 对象用户创建的 AK |
 | `--s3-secret-key` | (空) | S3 Secret Key。与 access key 配对使用 |
-| `--s3-endpoint` | (默认 AWS) | S3 endpoint 地址,**MinIO 必须指定**,如 `http://minio.internal:9000` |
-| `--s3-region` | (默认 AWS) | S3 region,AWS 原生 S3 需指定,如 `us-east-1` |
-| `--s3-path-style` | `false` | 是否使用 path-style access,**MinIO/S3 兼容服务必须设为 `true`** |
-| `--s3-ssl-enabled` | `true` | 是否启用 SSL,endpoint 是 `http://` 时设为 `false` |
-| `--s3-provider` | (空) | 凭证提供者,可选:`com.amazonaws.auth.EnvironmentVariableCredentialsProvider`(从环境变量读) 或 `com.amazonaws.auth.InstanceProfileCredentialsProvider`(EC2 metadata) |
+| `--s3-endpoint` | (默认 AWS) | S3 endpoint 地址,**MinIO/Pacific 必须指定**,如 `http://minio.internal:9000`、`https://10.0.8.10:8443` |
+| `--s3-region` | (默认 AWS) | 写入 `s3.region`,仅 `flink-s3-fs-presto` 实现识别;Hadoop S3A 实现请改用集群级 `s3.endpoint.region` |
+| `--s3-path-style` | `false` | 是否使用 path-style access,**MinIO/Pacific 等 S3 兼容服务必须设为 `true`** |
+| `--s3-ssl-enabled` | `true` | 写入 `s3.ssl.enabled`,Hadoop S3A 插件不识别该配置项,**实际不生效**;SSL 由 `--s3-endpoint` 的 `http://`/`https://` 决定 |
+| `--s3-provider` | (空) | 写入 `s3.amazonaws.com.credentials.provider`,Hadoop S3A 插件不识别;建议直接用 AK/SK,不要依赖环境变量链 |
 
 **MinIO 示例**:
 
@@ -1449,25 +1608,22 @@ jar tf /appdata/flink/plugins/s3-fs-hadoop/flink-s3-fs-hadoop-1.19.2.jar \
 # 期望:输出 >= 1(包含 Hadoop S3A 实现)
 
 # 3. 验证 Flink 能识别 s3:// scheme(启动集群后在 JM 节点执行)
-# 方式 A:提交一个临时作业测试 checkpoint 路径
+# 注意:standalone(session)模式下 S3 凭证必须已写入 flink-conf.yaml(§5.1),
+# 作业级 --s3-* 参数不会参与 JM 的 FileSystem 初始化,仅可验证插件是否加载
 /appdata/flink/bin/flink run -d \
   -c org.apache.flink.examples.java.wordcount.WordCount \
   /appdata/flink/examples/batch/WordCount.jar \
-  --checkpoint-path s3://my-bucket/flink-test/wordcount \
-  --s3-endpoint http://minio.internal:9000 \
-  --s3-access-key minioadmin \
-  --s3-secret-key minioadminpassword \
-  --s3-path-style true \
-  --s3-ssl-enabled false
-# 提交成功说明 S3 插件工作正常;报 UnsupportedFileSystemSchemeException 说明插件缺失或未加载
+  --checkpoint-path s3://flink-checkpoints/flink-test/wordcount
+# 提交成功且 checkpoint 能完成,说明插件加载 + 集群级 S3 配置均正常;
+# 报 UnsupportedFileSystemSchemeException 说明插件缺失或未加载
 
-# 4. 列出 S3 上的测试 checkpoint(使用 aws cli 或 mc)
-aws s3 ls s3://my-bucket/flink-test/wordcount/
+# 4. 列出 S3 上的测试 checkpoint(使用 aws cli 或 mc;Pacific 需 --endpoint-url)
+aws --endpoint-url https://10.0.8.10:8443 s3 ls s3://flink-checkpoints/flink-test/wordcount/
 # 或 MinIO mc
-mc ls myminio/flink-test/wordcount/
+mc ls myminio/flink-checkpoints/flink-test/wordcount/
 
 # 5. 清理测试数据
-aws s3 rm s3://my-bucket/flink-test/ --recursive
+aws --endpoint-url https://10.0.8.10:8443 s3 rm s3://flink-checkpoints/flink-test/ --recursive
 ```
 
 ### 11.6 常见问题排查(S3 相关)
@@ -1478,10 +1634,15 @@ aws s3 rm s3://my-bucket/flink-test/ --recursive
 | `ClassNotFoundException: org.apache.hadoop.fs.s3a.S3AFileSystem` | S3 插件 JAR 被破坏或版本不匹配 | 重新从 deploy 目录拷贝对应版本的 JAR |
 | `NoSuchMethodError: com.amazonaws.services.s3.AmazonS3` | 类加载器冲突(多份 AWS SDK) | 确保只装一个 S3 插件(hadoop 或 presto),不要同时装 |
 | `403 AccessDenied` | AK/SK 错误或 bucket 权限不足 | 检查 s3.access-key / s3.secret-key,验证 bucket policy |
-| `SignatureDoesNotMatch` | MinIO/S3 兼容服务的 path-style 未开启 | 设置 `s3.path-style-access: true` |
-| `BucketNotFoundException` | MinIO endpoint + path-style 配置问题 | 检查 `s3.endpoint` 是否正确,是否需要加端口(如 `http://minio:9000`) |
+| `SignatureDoesNotMatch` | path-style 未开启,或节点时钟偏差超过 15 分钟 | 设置 `s3.path-style-access: true`;用 `chronyd` 校时 |
+| `BucketNotFoundException` | MinIO/Pacific endpoint + path-style 配置问题 | 检查 `s3.endpoint` 是否正确,是否需要加端口(如 `http://minio:9000`) |
 | Checkpoint 卡在 `IN_PROGRESS` | S3 endpoint 网络不通 | `telnet minio.internal 9000` 或 `curl http://minio.internal:9000/minio/health/live` |
 | `s3://` 写入成功但恢复失败 | S3 插件和 Flink 版本不一致 | 确保 flink-s3-fs-hadoop-1.19.2.jar 与 Flink 主程序 1.19.2 完全对应 |
+| **Checkpoint 初始化即失败**:`NoAuthWithAWSException: No AWS Credentials provided by ...` / `SdkClientException: Unable to load AWS credentials` | 凭证没写进 JM 实际加载的 flink-conf.yaml;或只通过作业级 `--s3-*` 注入(session 模式不生效);或只 export 了环境变量而 JM 进程未继承 | 把 AK/SK 写入**所有节点**的 flink-conf.yaml 后 `stop-cluster.sh && start-cluster.sh`(见 §2.9.5);若 AK/SK 已写入仍报错,显式指定 `s3.aws.credentials.provider: org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider` |
+| `UnknownHostException: <bucket>.<endpoint>` | 未开启 path-style,请求被发往虚拟主机域名 | `s3.path-style-access: true` |
+| 初始化阶段卡在 `getBucketRegion` / region 相关报错 | 未配置 `s3.endpoint.region`,S3A 正在探测 AWS 区域 | 设置非空 `s3.endpoint.region`(如 `cn-north-1`),并配 `fs.s3a.bucket.probe: 0` |
+| `PKIX path building failed` / `SSLHandshakeException` | Pacific 使用自签/私有 CA 证书 | 把 CA 导入 JDK truststore 并配置 `javax.net.ssl.trustStore`(见 §2.9.4) |
+| 大 state checkpoint 上传中断 | 单次请求超时或分片参数不匹配 | 调大 `fs.s3a.connection.request.timeout`,`fs.s3a.multipart.size` 用默认 64MB 即可 |
 
 ---
 
